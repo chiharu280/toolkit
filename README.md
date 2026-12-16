@@ -15,6 +15,7 @@
 
 | 工具 | 用途 | 来源 |
 | --- | --- | --- |
+| [kb](kb/) | 本机授权范围内的知识检索、元数据检查、审计和统计 | 本目录维护，配套知识库 .kb/README.md |
 | [onnxops](onnxops/) | 静态统计 ONNX 节点，附 Ubuntu 安装教程及独立验收脚本 | 本机 onnxops 移植，本目录维护 |
 | [camera_capture](camera_capture/) | 用 OpenCV 从摄像头拍一张照片，或按指定帧率拍摄指定张数 | 本目录新建 |
 | [git_repos](git_repos/) | 跨平台扫描目录中的 Git 仓库并汇总未提交与未跟踪内容 | 本目录新建 |
