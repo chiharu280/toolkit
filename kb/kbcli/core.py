@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -21,6 +22,14 @@ CATEGORIES = dict(zip(
     ("project", "tech", "workflow", "standard", "daily_log"),
 ))
 ACCESS = {"public", "private", "internal", "legacy"}
+ID = re.compile(r"[a-z][a-z0-9-]{2,95}")
+# Updating notes are quarantined on common credential patterns, without printing matches.
+SECRET = re.compile(
+    r"-----BEGIN (?:\w+ )*PRIVATE KEY-----|https?://[^/\s:]+:[^/\s]+@|"
+    r"""(?:password|access_token|api_key|secret|passwd)["']?\s*[:=]\s*["']?[\w-]{8,}|"""
+    r"\b(?:github_pat_[\w]{50,}|gh[pousr]_[\w]{30,}|AKIA[A-Z0-9]{16}|"
+    r"sk-[\w-]{25,}|bearer +[\w.-]{18,})", re.I
+)
 MD = MarkdownIt("commonmark").enable("table")
 INDEX_LINK = re.compile(r"\]\(([^)]+\.md)\)")
 MAX_BYTES = 4 * 1024 * 1024
@@ -131,15 +140,71 @@ def default_config():
     return home / "engineering-kb/config.json"
 
 
+def grants_for(cfg):
+    """Compile only explicitly named members. Constraints intersect, never fall back."""
+    version = cfg.get("version", 1)
+    groups, deny = cfg.get("collections", {}), cfg.get("deny", [])
+    if not isinstance(groups, dict) or not isinstance(deny, list):
+        raise Invalid()
+
+    def key(path):
+        return unicodedata.normalize("NFC", path).casefold()
+
+    blocked = set()
+    for item in deny:
+        if not isinstance(item, str) or not relative(item.removesuffix("/")):
+            raise Invalid()
+        blocked.add(key(item.removesuffix("/")))
+
+    result, spelling = {}, {}
+
+    def include(entries, group=False):
+        if not isinstance(entries, dict):
+            raise Invalid()
+        for path, rule in entries.items():
+            if not core_path(path) or not isinstance(rule, dict):
+                raise Invalid()
+            name = key(path)
+            if spelling.setdefault(name, path) != path:
+                raise Invalid()
+            if any(name == b or name.startswith(b + "/") for b in blocked):
+                continue
+            if set(rule) == {"access", "sha256"} and not group:
+                if rule["access"] not in ACCESS or not re.fullmatch("[0-9a-f]{64}", rule["sha256"]):
+                    raise Invalid()
+            elif version == 2 and set(rule) == {"access", "id"}:
+                if rule["access"] not in {"public", "private"} or not ID.fullmatch(rule["id"]):
+                    raise Invalid()
+            else:
+                raise Invalid()
+            previous = result.setdefault(path, {})
+            if any(k in previous and previous[k] != v for k, v in rule.items()):
+                raise Invalid()
+            previous.update(rule)
+
+    for label, group in groups.items():
+        if not ID.fullmatch(label) or not isinstance(group, dict):
+            raise Invalid()
+        if set(group) != {"approved", "members"} or type(group["approved"]) is not bool:
+            raise Invalid()
+        if group["approved"]:
+            include(group["members"], group=True)
+    include(cfg.get("documents", {}))
+    return result
+
+
 def config(root_arg, config_arg):
     explicit = config_arg or os.environ.get("KB_CONFIG")
     file = Path(config_arg).expanduser() if config_arg else default_config()
     cfg = {}
     if explicit or file.exists():
         cfg = json.loads(bounded(file).decode("utf-8-sig"), object_pairs_hook=pairs)
-        if not isinstance(cfg, dict) or cfg.get("version") != 1:
+        if not isinstance(cfg, dict) or type(cfg.get("version")) is not int or cfg["version"] not in (1, 2):
             raise Invalid()
-        if set(cfg) - {"version", "root", "documents", "repositories"}:
+        keys = {"version", "root", "documents", "repositories"}
+        if cfg["version"] == 2:
+            keys.update({"collections", "deny"})
+        if set(cfg) - keys:
             raise Invalid()
         if not isinstance(cfg.get("root"), str) or not Path(cfg["root"]).is_absolute():
             raise Invalid()
@@ -148,16 +213,9 @@ def config(root_arg, config_arg):
         raise Invalid()
     if not local_file(root, "INDEX.md"):
         raise Invalid()
-    grants, repos = cfg.get("documents", {}), cfg.get("repositories", {})
-    if not isinstance(grants, dict) or not isinstance(repos, dict):
+    grants, repos = grants_for(cfg), cfg.get("repositories", {})
+    if not isinstance(repos, dict):
         raise Invalid()
-    for name, grant in grants.items():
-        if not core_path(name) or not isinstance(grant, dict):
-            raise Invalid()
-        if set(grant) != {"access", "sha256"} or grant["access"] not in ACCESS:
-            raise Invalid()
-        if not re.fullmatch("[0-9a-f]{64}", grant["sha256"]):
-            raise Invalid()
     for key, path in repos.items():
         if not re.fullmatch("[a-z][a-z0-9-]{2,95}", key) or not Path(path).is_absolute():
             raise Invalid()
@@ -207,13 +265,25 @@ def load_docs(root, grants, validator):
             raw = bounded(local_file(root, name))
         except (Invalid, OSError):
             continue
-        if digest(raw) != grant["sha256"]:
+        if "sha256" in grant and digest(raw) != grant["sha256"]:
             continue
         try:
-            meta, body = split_header(raw.decode("utf-8-sig"))
+            text = raw.decode("utf-8-sig")
+            meta, body = split_header(text)
         except (Invalid, UnicodeError, yaml.YAMLError, ValueError, RecursionError):
+            if "id" in grant:
+                continue
             docs[name] = Document(name, raw, "", {}, ["front_matter"])
             continue
+        if "id" in grant:
+            if (meta.get("id") != grant["id"] or not validator.is_valid(meta)
+                    or meta.get("kb_schema") != 1 or SECRET.search(text)):
+                continue
+            label = meta.get("access")
+            if not isinstance(label, dict) or label.get("classification") != grant["access"]:
+                continue
+            if meta.get("category", CATEGORIES[name.split("/")[0]]) != CATEGORIES[name.split("/")[0]]:
+                continue
         if "kb_schema" in meta:
             access = meta.get("access")
             if isinstance(access, dict) and "classification" in access:

@@ -292,3 +292,101 @@ class KBTest(unittest.TestCase):
         plan = json.loads((folder / "tests/holdout.plan.json").read_bytes())
         self.assertTrue(plan["exclude_from_tuning"])
         self.assertIsNone(plan["results"])
+
+    def collection(self, approved=True):
+        self.values.update(version=2, documents={}, collections={
+            "learning": {"approved": approved, "members": {
+                A: {"id": "kb-test-one", "access": "private"}
+            }}
+        })
+
+    def test_closed_membership_and_update(self):
+        self.collection(False)
+        self.call("stats", code=3)
+        self.values["collections"]["learning"]["approved"] = True
+        self.write(B, note(BASE.replace("one", "two"), "# " + SENTINEL))
+        self.write(A, note(body="# Updated\nNew marker\n"))
+        self.assertEqual(self.call("search", "marker")["results"][0]["path"], A)
+        self.assertEqual(self.call("stats")["documents"], 1)
+        self.call("search", SENTINEL, code=3)
+        self.write(A, note(BASE.replace("one", "other")))
+        self.call("stats", code=3)
+
+    def test_individual_updating_and_explicit_v1_lock(self):
+        rule = {"access": "private", "id": "kb-test-one"}
+        self.values["documents"][A] = rule
+        self.call("stats", code=2)
+        self.values["version"] = 2
+        self.write(A, note(body="# Safe edit\n"))
+        self.assertEqual(self.call("stats")["documents"], 1)
+        for access in ("legacy", "internal", "restricted", "unknown"):
+            rule["access"] = access
+            self.call("stats", code=2)
+
+    def test_pin_and_deny_override_collection(self):
+        pin = self.values["documents"][A]
+        self.collection()
+        self.values["documents"][A] = pin
+        self.assertEqual(self.call("stats")["documents"], 1)
+        self.write(A, note(body="# Edited\n"))
+        self.call("stats", code=3)
+        self.write(A, note())
+        for entry in (A, "02-Tech-Stack/", A.upper()):
+            self.values["deny"] = [entry]
+            with patch("kbcli.__main__.load_docs", wraps=core.load_docs) as loader:
+                self.call("stats", code=3)
+                self.assertEqual(loader.call_args.args[1], {})
+        self.values["deny"] = []
+        pin["access"] = "public"
+        self.call("stats", code=2)
+
+    def test_policy_does_not_expand_on_bad_metadata(self):
+        self.collection()
+        for data in (note(BASE.replace("private", "internal")), note(BASE.replace("private", "public")),
+                     note(BASE.replace("private", "restricted")), note(BASE.replace("private", "unknown")),
+                     note(BASE + "id: duplicate\n"), note(BASE + "category: project\n"),
+                     "# Legacy", note(body="# Secure\npassword=synthetic_fixture_123\n")):
+            self.write(A, data)
+            for cmd in (["check"], ["search", "Test"], ["audit"], ["stats"]):
+                self.call(*cmd, code=3)
+
+    def test_no_directory_or_glob_grant(self):
+        for name in ("02-Tech-Stack/*", "01-Projects/", "00-Personal-CV/c.md", "99-raw/x.md",
+                     "02-Tech-Stack/Ultralytics/x.md", "02-Tech-Stack/../a.md"):
+            self.collection()
+            members = self.values["collections"]["learning"]["members"]
+            members[name] = members.pop(A)
+            self.call("stats", code=2)
+        self.collection("yes")
+        self.call("doctor", code=2)
+
+    def test_discovery_from_foreign_cwd(self):
+        self.collection()
+        self.values["repositories"] = {"toolkit": str(TOOL.parent)}
+        self.cfg.write_text(json.dumps(self.values), encoding="utf-8")
+        other = self.home / "foreign"
+        other.mkdir()
+        (other / "INDEX.md").write_text(SENTINEL)
+        (other / "config.json").write_text(SENTINEL)
+        env = dict(os.environ, KB_CONFIG=str(self.cfg), PYTHONDONTWRITEBYTECODE="1")
+        env["PATH"] = str(TOOL) + os.pathsep + env["PATH"]
+        command = ["kb"] if os.name == "posix" else [sys.executable, str(TOOL / "kb")]
+        result = subprocess.run([*command, "stats", "--json"], cwd=other, env=env,
+                                check=True, capture_output=True)
+        self.assertEqual(json.loads(result.stdout)["documents"], 1)
+        self.assertNotIn(SENTINEL.encode(), result.stdout + result.stderr)
+        self.assertTrue(self.call("doctor")["toolkit_available"])
+
+    def test_no_implicit_grants_from_repository_config(self):
+        self.collection()
+        self.cfg = self.root / "config.json"
+        self.call("stats", code=2)
+        self.cfg = self.home / "grants.json"
+        self.values["version"] = 1
+        self.call("stats", code=2)
+
+    def test_web_url_is_not_a_drive_path(self):
+        self.put(A, note(body="# References\n[site](https://example.invalid/data/index)\n"))
+        self.assertNotIn("machine_path", self.codes("audit", code=0))
+        self.put(A, note(body="# Example\nC:\\Users\\example\\note.md\n"))
+        self.assertIn("machine_path", self.codes("audit", code=0))

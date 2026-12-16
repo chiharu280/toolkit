@@ -10,13 +10,9 @@ from collections import Counter
 from datetime import date
 from urllib.parse import unquote, urlsplit
 
-from .core import MD, mapped, relative
+from .core import MD, SECRET, mapped, relative
 
-HOME = re.compile(r"(?:/(?:home|Users)/[^/\s]+|[a-zA-Z]:[\\/]|/(?:mnt|media|workspace|data)/)")
-SECRET = re.compile(
-    r"-----BEGIN (?:\w+ )*PRIVATE KEY-----|https?://[^/\s:]+:[^/\s]+@|"
-    r"(?:password|access_token|api_key)\s*[:=]\s*[\w-]{8,}", re.I
-)
+HOME = re.compile(r"(?<![\w/])(?:/(?:home|Users)/[^/\s]+|[a-zA-Z]:[\\/]|/(?:mnt|media|workspace|data)/)")
 
 
 def structure(text):

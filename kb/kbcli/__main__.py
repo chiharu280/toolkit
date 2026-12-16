@@ -2,10 +2,11 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 from collections import Counter
 
 from .checks import inspect
-from .core import Invalid, config, index_lines, load_docs, mapped, ranks, schema
+from .core import Invalid, config, index_lines, load_docs, local_file, mapped, ranks, schema
 
 
 class Parser(argparse.ArgumentParser):
@@ -40,8 +41,10 @@ def run(args):
     root, grants, repos = config(args.root, args.config)
     validator = schema(root)
     if args.command == "doctor":
+        toolkit = repos.get("toolkit")
+        available = bool(toolkit and local_file(Path(toolkit).resolve(), "kb/pyproject.toml"))
         return 0, dict(schema=1, python=sys.version.split()[0], backend="text",
-                       configured=bool(grants), persistent_cache=False)
+                       configured=bool(grants), persistent_cache=False, toolkit_available=available)
     docs = load_docs(root, grants, validator)
     if not docs:
         return 3, {"error": "no_authorized_documents"}
