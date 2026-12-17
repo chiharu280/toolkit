@@ -1,4 +1,4 @@
-"""Only trusted, explicitly granted bytes can enter the working set."""
+"""Markdown discovery, local paths and structured metadata."""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +7,6 @@ import os
 import re
 import stat
 import sys
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -21,9 +20,8 @@ CATEGORIES = dict(zip(
     ("01-Projects", "02-Tech-Stack", "03-Workflow-Tools", "04-Standard-Specs", "05-Daily-Log"),
     ("project", "tech", "workflow", "standard", "daily_log"),
 ))
-ACCESS = {"public", "private", "internal", "legacy"}
 ID = re.compile(r"[a-z][a-z0-9-]{2,95}")
-# Updating notes are quarantined on common credential patterns, without printing matches.
+# Never store or echo matching lines, including example tokens.
 SECRET = re.compile(
     r"-----BEGIN (?:\w+ )*PRIVATE KEY-----|https?://[^/\s:]+:[^/\s]+@|"
     r"""(?:password|access_token|api_key|secret|passwd)["']?\s*[:=]\s*["']?[\w-]{8,}|"""
@@ -90,14 +88,15 @@ def relative(name):
                for p in name.split("/"))
 
 
+EXCLUDED = {"99-raw", "raw", "00-personal-cv", "个人履历", "待删除", "ultralytics", "agents.md"}
+
+
 def core_path(name):
-    if not relative(name) or not name.endswith(".md"):
+    if not relative(name) or not name.lower().endswith(".md"):
         return False
     parts = name.split("/")
     return (len(parts) >= 2 and parts[0] in CATEGORIES
-            and not any(p.startswith(".") or p.casefold() in {
-                "99-raw", "00-personal-cv", "待删除", "ultralytics", "agents.md", "index.md"
-            } for p in parts[1:]))
+            and not any(p.startswith(".") or p.casefold() in EXCLUDED for p in parts[1:]))
 
 
 def local_file(root, name):
@@ -140,86 +139,64 @@ def default_config():
     return home / "engineering-kb/config.json"
 
 
-def grants_for(cfg):
-    """Compile only explicitly named members. Constraints intersect, never fall back."""
-    version = cfg.get("version", 1)
-    groups, deny = cfg.get("collections", {}), cfg.get("deny", [])
-    if not isinstance(groups, dict) or not isinstance(deny, list):
-        raise Invalid()
-
-    def key(path):
-        return unicodedata.normalize("NFC", path).casefold()
-
-    blocked = set()
-    for item in deny:
-        if not isinstance(item, str) or not relative(item.removesuffix("/")):
-            raise Invalid()
-        blocked.add(key(item.removesuffix("/")))
-
-    result, spelling = {}, {}
-
-    def include(entries, group=False):
-        if not isinstance(entries, dict):
-            raise Invalid()
-        for path, rule in entries.items():
-            if not core_path(path) or not isinstance(rule, dict):
-                raise Invalid()
-            name = key(path)
-            if spelling.setdefault(name, path) != path:
-                raise Invalid()
-            if any(name == b or name.startswith(b + "/") for b in blocked):
-                continue
-            if set(rule) == {"access", "sha256"} and not group:
-                if rule["access"] not in ACCESS or not re.fullmatch("[0-9a-f]{64}", rule["sha256"]):
-                    raise Invalid()
-            elif version == 2 and set(rule) == {"access", "id"}:
-                if rule["access"] not in {"public", "private"} or not ID.fullmatch(rule["id"]):
-                    raise Invalid()
-            else:
-                raise Invalid()
-            previous = result.setdefault(path, {})
-            if any(k in previous and previous[k] != v for k, v in rule.items()):
-                raise Invalid()
-            previous.update(rule)
-
-    for label, group in groups.items():
-        if not ID.fullmatch(label) or not isinstance(group, dict):
-            raise Invalid()
-        if set(group) != {"approved", "members"} or type(group["approved"]) is not bool:
-            raise Invalid()
-        if group["approved"]:
-            include(group["members"], group=True)
-    include(cfg.get("documents", {}))
-    return result
-
-
-def config(root_arg, config_arg):
-    explicit = config_arg or os.environ.get("KB_CONFIG")
+def config(root_arg=None, config_arg=None):
     file = Path(config_arg).expanduser() if config_arg else default_config()
     cfg = {}
-    if explicit or file.exists():
+    if config_arg or os.environ.get("KB_CONFIG") or file.exists():
         cfg = json.loads(bounded(file).decode("utf-8-sig"), object_pairs_hook=pairs)
-        if not isinstance(cfg, dict) or type(cfg.get("version")) is not int or cfg["version"] not in (1, 2):
+        if not isinstance(cfg, dict):
             raise Invalid()
-        keys = {"version", "root", "documents", "repositories"}
-        if cfg["version"] == 2:
-            keys.update({"collections", "deny"})
-        if set(cfg) - keys:
-            raise Invalid()
-        if not isinstance(cfg.get("root"), str) or not Path(cfg["root"]).is_absolute():
-            raise Invalid()
-    root = Path(root_arg or cfg.get("root") or os.environ.get("KB_ROOT") or ".").resolve()
-    if cfg and (root != Path(cfg["root"]).resolve() or file.resolve().is_relative_to(root)):
-        raise Invalid()
+    source = cfg.get("root") if config_arg else os.environ.get("KB_ROOT")
+    root = Path(root_arg or source or cfg.get("root") or ".").expanduser().resolve()
     if not local_file(root, "INDEX.md"):
         raise Invalid()
-    grants, repos = grants_for(cfg), cfg.get("repositories", {})
-    if not isinstance(repos, dict):
+    repos = cfg.get("repositories", {})
+    if not isinstance(repos, dict) or any(
+        not ID.fullmatch(k) or not isinstance(v, str) or not Path(v).is_absolute()
+        for k, v in repos.items()
+    ):
         raise Invalid()
-    for key, path in repos.items():
-        if not re.fullmatch("[a-z][a-z0-9-]{2,95}", key) or not Path(path).is_absolute():
-            raise Invalid()
-    return root, grants, repos
+    return root, repos
+
+
+OFFICIAL = "02-Tech-Stack/Ultralytics/snapshot/"
+PAGES = OFFICIAL + "upstream/docs/en/"
+
+
+def discover(root, corpus="core"):
+    """Enumerate files independently of INDEX.md. Prune before traversing directories."""
+    starts = [PAGES.rstrip("/")] if corpus == "official" else CATEGORIES
+    for start in starts:
+        # Check every ancestor before walking, including the official corpus prefix.
+        base = root
+        for part in start.split("/"):
+            base /= part
+            if base.is_symlink() or not base.is_dir() or linked(base):
+                break
+        else:
+            for folder, dirs, names in os.walk(base, onerror=walk_error):
+                here = Path(folder)
+                dirs[:] = sorted(d for d in dirs if not linked(here / d)
+                                 and not d.startswith(".") and (corpus == "official"
+                                 or d.casefold() not in EXCLUDED))
+                for leaf in sorted(names):
+                    path = here / leaf
+                    name = path.relative_to(root).as_posix()
+                    if leaf.startswith(".") or not leaf.lower().endswith(".md"):
+                        continue
+                    if corpus == "core" and not core_path(name):
+                        continue
+                    if not linked(path) and path.is_file() and relative(name):
+                        yield name
+
+
+def walk_error(exc):
+    raise exc
+
+
+def linked(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 def schema(root):
@@ -258,55 +235,53 @@ class Document:
         return CATEGORIES[self.path.split("/", 1)[0]]
 
 
-def load_docs(root, grants, validator):
-    docs = {}
-    for name, grant in grants.items():
+def redact(text):
+    text = re.sub(r"-----BEGIN (?:\w+ )*PRIVATE KEY-----[ \t]*\r?\n.*?(?:-----END (?:\w+ )*PRIVATE KEY-----|\Z)",
+                  lambda m: "[redacted]" + "\n"*m[0].count("\n"), text, flags=re.S)
+    return "".join("[redacted]" + ("\n" if line.endswith("\n") else "")
+                   if SECRET.search(line) else line for line in text.splitlines(keepends=True))
+
+
+def document(name, raw, validator, official=False):
+    if b"\0" in raw:
+        raise Invalid()
+    text = raw.decode("utf-8-sig")
+    if official:
+        # Upstream uses a different schema. Skip its optional YAML header.
+        m = re.match(r"\A---\r?\n.*?\n---(?:\r?\n|$)", text, re.S)
+        return Document(name, raw, redact(text[m.end():] if m else text), {})
+    try:
+        meta, body = split_header(text)
+    except (Invalid, yaml.YAMLError, ValueError, RecursionError):
+        return Document(name, raw, "", {}, ["front_matter"])
+    if "kb_schema" in meta:
+        valid = validator.is_valid(meta)
+    else:
+        valid = not {"claim_id", "evidence", "verified_on", "evidence_level"}.intersection(meta)
+    return Document(name, raw, redact(body), meta if valid else {}, [] if valid else ["schema"])
+
+
+def load_docs(root, validator, corpus="core", names=None):
+    result = {}
+    for name in discover(root, corpus) if names is None else names:
         try:
             raw = bounded(local_file(root, name))
-        except (Invalid, OSError):
-            continue
-        if "sha256" in grant and digest(raw) != grant["sha256"]:
-            continue
-        try:
-            text = raw.decode("utf-8-sig")
-            meta, body = split_header(text)
-        except (Invalid, UnicodeError, yaml.YAMLError, ValueError, RecursionError):
-            if "id" in grant:
-                continue
-            docs[name] = Document(name, raw, "", {}, ["front_matter"])
-            continue
-        if "id" in grant:
-            if (meta.get("id") != grant["id"] or not validator.is_valid(meta)
-                    or meta.get("kb_schema") != 1 or SECRET.search(text)):
-                continue
-            label = meta.get("access")
-            if not isinstance(label, dict) or label.get("classification") != grant["access"]:
-                continue
-            if meta.get("category", CATEGORIES[name.split("/")[0]]) != CATEGORIES[name.split("/")[0]]:
-                continue
-        if "kb_schema" in meta:
-            access = meta.get("access")
-            if isinstance(access, dict) and "classification" in access:
-                if access["classification"] != grant["access"] or grant["access"] == "legacy":
-                    continue
-            valid = validator.is_valid(meta)
-        else:
-            if grant["access"] != "legacy" or "access" in meta:
-                continue
-            valid = not {"claim_id", "evidence", "verified_on", "evidence_level"}.intersection(meta)
-        doc = Document(name, raw, body, meta if valid else {}, [] if valid else ["schema"])
-        docs[name] = doc
-    return docs
+            result[name] = document(name, raw, validator, corpus == "official")
+        except (Invalid, OSError, UnicodeError):
+            result[name] = Document(name, b"", "", {}, ["unreadable"])
+    return result
 
 
-def index_lines(root, docs):
+def index_lines(root, docs, raw=None):
     if not docs:
         return {}
     result = {}
-    for line in bounded(local_file(root, "INDEX.md")).decode("utf-8-sig").splitlines():
+    if raw is None:
+        raw = bounded(local_file(root, "INDEX.md"))
+    for line in raw.decode("utf-8-sig").splitlines():
         links = [unquote(p) for p in INDEX_LINK.findall(line)]
         if len(links) == 1 and links[0] in docs:
-            result.setdefault(links[0], line)
+            result.setdefault(links[0], redact(line))
     return result
 
 

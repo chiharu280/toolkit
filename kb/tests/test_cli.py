@@ -48,9 +48,12 @@ class KBTest(unittest.TestCase):
         self.root = self.home / "kb"
         (self.root / ".kb").mkdir(parents=True)
         shutil.copyfile(SOURCE / ".kb/schema.yaml", self.root / ".kb/schema.yaml")
-        self.cfg = self.home / "grants.json"
-        self.values = {"root": str(self.root), "version": 1, "documents": {}}
-        self.write("INDEX.md", f"- [A]({A}) 量化 QNN\n- [B]({B}) 临时\n")
+        self.cfg = self.home / "config.json"
+        env = patch.dict(os.environ, {"KB_CACHE_DIR": str(self.home / "cache"), "KB_ROOT": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.values = {"root": str(self.root)}
+        self.write("INDEX.md", f"- [A]({A}) 量化 QNN\n")
         self.put(A, note())
 
     def write(self, path, data):
@@ -59,9 +62,12 @@ class KBTest(unittest.TestCase):
         file.write_bytes(data.encode())
         return file
 
-    def put(self, path, data, access="private"):
+    def put(self, path, data):
         f = self.write(path, data)
-        self.values["documents"][path] = {"access": access, "sha256": digest(f.read_bytes())}
+        index = self.root / "INDEX.md"
+        if path == B and B not in index.read_text():
+            with index.open("a", encoding="utf-8") as h:
+                h.write(f"- [B]({B}) 临时\n")
         return f
 
     def call(self, *args, code=0):
@@ -79,16 +85,16 @@ class KBTest(unittest.TestCase):
 
     def test_b0_b1_b2_exact_and_stable(self):
         self.put(A, note(body="# A\n"))
-        self.put(B, "# B\n量化 qnn\n", "legacy")
+        self.put(B, "# B\n量化 qnn\n")
         for mode, paths in (("B0", [A]), ("B1", [B]), ("B2", [A, B])):
             answer = self.call("search", "QNN", "量化", "--mode", mode)
             self.assertEqual([v["path"] for v in answer["results"]], paths)
         self.assertEqual(len(self.call("search", "量化", "--top", "1")["results"]), 1)
-        self.call("search", "量化", "absent", code=3)
-        self.call("search", "kb-test-one", code=3)
+        self.call("search", "量化", "absent", "--mode", "B2", code=3)
+        self.call("search", "kb-test-one", "--mode", "B2", code=3)
 
     def test_legacy_header_and_unknown_fields(self):
-        self.put(B, "---\nname: original\ntype: project\n---\n# Older\n", "legacy")
+        self.put(B, "---\nname: original\ntype: project\n---\n# Older\n")
         self.put(A, note(BASE + "custom: {other: 5}\n"))
         self.assertEqual(self.call("stats")["schema_v1"], 1)
         self.assertEqual(self.call("check")["issues"], [])
@@ -98,7 +104,7 @@ class KBTest(unittest.TestCase):
                      "x: !local foo\n", "x: [\n", "x: {a: 1, a: 2}\n"]:
             self.put(A, note(BASE + text + "key: " + SENTINEL + "\n"))
             self.assertIn("front_matter", self.codes("check"))
-            self.call("search", "量化", code=3)
+            self.call("search", "量化", "--mode", "B2", code=3)
 
     def test_schema_rejects_drift_and_promotions(self):
         for extra in ("level: E5\n", "verified: true\n", "scope: {versions: []}\n",
@@ -128,58 +134,10 @@ class KBTest(unittest.TestCase):
         self.put(A, note(BASE + "category: project\nreview: {policy: manual, reviewed_on: '2999-01-01'}\n"))
         self.assertTrue({"category", "future_review"} <= self.codes("check"))
 
-    def test_unauthorized_data_never_opened_or_listed(self):
-        other = "01-Projects/" + SENTINEL + ".md"
-        self.write(other, "# " + SENTINEL)
-        self.write("INDEX.md", f"[Hidden]({other}) {SENTINEL}\n[A]({A})\n")
-        original = core.bounded
-        def guard(p):
-            self.assertNotIn(SENTINEL, str(p))
-            return original(p)
-        with patch("kbcli.core.bounded", guard):
-            for cmd in ["doctor", "stats", "check", "audit"]:
-                self.call(cmd)
-            self.call("search", SENTINEL, code=3)
-            self.assertEqual(self.call("stats")["documents"], 1)
-        self.assertEqual(self.call("search", "量化")["results"][0]["path"], A)
-
-    def test_no_grants_no_results(self):
-        self.values["documents"] = {}
-        for cmd in (["search", "量化"], ["stats"], ["audit"], ["check"]):
-            self.call(*cmd, code=3)
-        self.assertFalse(self.call("doctor")["configured"])
-
-    def test_class_mismatch_and_restricted(self):
-        for label in ("internal", "restricted", "unknown"):
-            self.put(B, note(BASE.replace("private", label), "# " + SENTINEL))
-            self.call("search", SENTINEL, code=3)
-            self.assertEqual(self.call("stats")["documents"], 1)
-            self.assertIn("grant_unavailable", self.codes("check"))
-
-    def test_raw_cv_snapshot_and_outside_never_granted(self):
-        for name in ["99-raw/x.md", "00-Personal-CV/x.md", "02-Tech-Stack/Ultralytics/x.md",
-                     "01-Projects/待删除/x.md", "01-Projects/../x.md", "01-Projects/.git/a.md",
-                     "01-Projects/C:\\x.md", "/tmp/private.md"]:
-            self.values["documents"] = {name: {"access": "legacy", "sha256": "0"*64}}
-            self.call("stats", code=2)
-
-    def test_symlink_and_changed_grant(self):
-        self.write(A, SENTINEL)
-        self.call("stats", code=3)
-        original = self.home / "other.md"
-        original.write_text(SENTINEL)
-        (self.root / B).parent.mkdir()
-        try:
-            (self.root / B).symlink_to(original)
-        except OSError:
-            self.skipTest("symlink unavailable")
-        self.values["documents"][B] = {"access": "legacy", "sha256": digest(original.read_bytes())}
-        self.call("search", SENTINEL, code=3)
-
     def test_index_anchors_and_non_disclosure(self):
         self.put(A, note(body=f"# A\n## 演示 小节\n[ok](#演示-小节)\n[bad](#bad)\n"
                               f"[link](../01-Projects/{SENTINEL}.md)\n[external](../../{SENTINEL})\n"))
-        self.assertEqual(self.codes("check"), {"missing_anchor", "external_unavailable", "link_unchecked"})
+        self.assertEqual(self.codes("check"), {"missing_anchor", "external_unavailable", "missing_link"})
         self.write("INDEX.md", "# Blank\n")
         self.assertIn("not_in_index", self.codes("check"))
 
@@ -202,7 +160,7 @@ class KBTest(unittest.TestCase):
         self.call("search", SENTINEL, "--top", "-1", code=2)
         self.call("stats", "--bad-" + SENTINEL, code=2)
         self.call("stats", "--root", str(self.home), code=2)
-        self.values["extra"] = SENTINEL
+        self.values["repositories"] = SENTINEL
         self.call("audit", code=2)
 
     def test_no_remote_schema(self):
@@ -227,7 +185,7 @@ class KBTest(unittest.TestCase):
         git("add", "--", A)
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgSign=false", "-c", "core.hooksPath=disabled", "commit", "-qm", "fixture")
-        self.put(B, "# Test\n", "legacy")
+        self.put(B, "# Test\n")
         self.put(A, note(body="# Changed\n"))
         before = git("status", "--porcelain")
         self.assertEqual(self.codes("audit", code=0), {"absent_from_head", "bytes_differ_from_head"})
@@ -279,7 +237,7 @@ class KBTest(unittest.TestCase):
                 else:
                     self.assertEqual(hit["claims"][0]["state"], want)
                 self.assertNotIn("level", hit)
-                self.assertNotIn("statement", json.dumps(hit))
+                self.assertNotIn("level", hit["claims"][0] if hit["claims"] else {})
 
     def test_feedback_and_holdout(self):
         folder = SOURCE / ".kb"
@@ -291,102 +249,181 @@ class KBTest(unittest.TestCase):
         self.assertTrue(validate.is_valid(dict(record, applicable=None, reason="scope")))
         plan = json.loads((folder / "tests/holdout.plan.json").read_bytes())
         self.assertTrue(plan["exclude_from_tuning"])
-        self.assertIsNone(plan["results"])
+        self.assertTrue(plan["minimum_questions"] >= 12)
 
-    def collection(self, approved=True):
-        self.values.update(version=2, documents={}, collections={
-            "learning": {"approved": approved, "members": {
-                A: {"id": "kb-test-one", "access": "private"}
-            }}
-        })
+    def test_all_classifications_are_descriptive(self):
+        for label in ("public", "private", "internal", "restricted", "unknown"):
+            self.put(A, note(BASE.replace("private", label)))
+            self.assertEqual(self.call("show", "kb-test-one")["path"], A)
+            self.assertEqual(self.call("search", "量化")["results"][0]["path"], A)
 
-    def test_closed_membership_and_update(self):
-        self.collection(False)
-        self.call("stats", code=3)
-        self.values["collections"]["learning"]["approved"] = True
-        self.write(B, note(BASE.replace("one", "two"), "# " + SENTINEL))
-        self.write(A, note(body="# Updated\nNew marker\n"))
-        self.assertEqual(self.call("search", "marker")["results"][0]["path"], A)
-        self.assertEqual(self.call("stats")["documents"], 1)
+    def test_no_config_from_any_directory(self):
+        with patch("kbcli.core.default_config", return_value=self.home / "none"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(["stats", "--root", str(self.root), "--json"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["documents"], 1)
+
+    def test_discovery_before_navigation(self):
+        self.write(B, "# New\n新知识 自动归档\n")
+        self.assertEqual(self.call("search", "新知识")["results"][0]["path"], B)
+        self.assertIn("not_in_index", self.codes("check"))
+        self.write("INDEX.md", f"[new]({B}) 天枢\n[A]({A})\n")
+        self.assertEqual(self.call("search", "天枢")["results"][0]["path"], B)
+        self.assertEqual(self.call("show", B)["sections"][0]["line"], 1)
+
+    def test_incremental_and_rebuild(self):
+        self.write("INDEX.md", f"[A]({A})\n")
+        self.assertEqual(self.call("index")["added"], 1)
+        self.assertEqual(self.call("index")["unchanged"], 1)
+        f = self.root / A
+        t = f.stat()
+        self.put(A, note(body="# Test\n\n## Output\n\n新词 FPGA\n"))
+        os.utime(f, ns=(t.st_atime_ns, t.st_mtime_ns))
+        self.assertEqual(self.call("index")["updated"], 1)
+        self.call("search", "量化", code=3)
+        fresh = self.call("search", "FPGA")
+        self.assertEqual(self.call("index", "--rebuild")["added"], 1)
+        self.assertEqual(fresh, self.call("search", "FPGA"))
+        f.rename(self.root / "02-Tech-Stack/z.md")
+        changes = self.call("index")
+        self.assertEqual((changes["added"], changes["removed"]), (1, 1))
+        self.call("show", A, code=3)
+
+    def test_equal_length_edit(self):
+        f = self.put(A, "# A\n旧值\n")
+        t = f.stat()
+        self.call("index")
+        self.put(A, "# A\n新值\n")
+        os.utime(f, ns=(t.st_atime_ns, t.st_mtime_ns))
+        self.assertEqual(self.call("search", "新值")["results"][0]["path"], A)
+        self.call("search", "旧值", code=3)
+
+    def test_index_rolls_back_on_failure(self):
+        self.call("index")
+        with patch("kbcli.index.sections", side_effect=ValueError(SENTINEL)):
+            self.call("index", "--rebuild", code=2)
+        self.assertEqual(self.call("index")["unchanged"], 1)
+
+    def test_excluded_material_and_outside_links(self):
+        for name in ["99-raw/x.md", "00-Personal-CV/x.md", "01-Projects/Raw/x.md",
+                     "01-Projects/待删除/x.md", "01-Projects/.hidden/x.md", "01-Projects/b.bin"]:
+            self.write(name, "# " + SENTINEL)
+        self.write("01-Projects/invalid.md", "\0binary " + SENTINEL)
         self.call("search", SENTINEL, code=3)
-        self.write(A, note(BASE.replace("one", "other")))
-        self.call("stats", code=3)
+        self.call("show", "../x.md", code=3)
+        self.assertEqual(self.call("index")["documents"], 1)
 
-    def test_individual_updating_and_explicit_v1_lock(self):
-        rule = {"access": "private", "id": "kb-test-one"}
-        self.values["documents"][A] = rule
-        self.call("stats", code=2)
-        self.values["version"] = 2
-        self.write(A, note(body="# Safe edit\n"))
-        self.assertEqual(self.call("stats")["documents"], 1)
-        for access in ("legacy", "internal", "restricted", "unknown"):
-            rule["access"] = access
-            self.call("stats", code=2)
+    def test_symlinks_do_not_enter_search(self):
+        other = self.home / "x.md"
+        other.write_text(SENTINEL)
+        try:
+            (self.root / "02-Tech-Stack/ref.md").symlink_to(other)
+            (self.root / "01-Projects").symlink_to(self.home, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlink unavailable")
+        self.assertEqual(self.call("index")["documents"], 1)
+        self.call("search", SENTINEL, code=3)
 
-    def test_pin_and_deny_override_collection(self):
-        pin = self.values["documents"][A]
-        self.collection()
-        self.values["documents"][A] = pin
-        self.assertEqual(self.call("stats")["documents"], 1)
-        self.write(A, note(body="# Edited\n"))
-        self.call("stats", code=3)
-        self.write(A, note())
-        for entry in (A, "02-Tech-Stack/", A.upper()):
-            self.values["deny"] = [entry]
-            with patch("kbcli.__main__.load_docs", wraps=core.load_docs) as loader:
-                self.call("stats", code=3)
-                self.assertEqual(loader.call_args.args[1], {})
-        self.values["deny"] = []
-        pin["access"] = "public"
-        self.call("stats", code=2)
+    def test_plain_terms_trigram_and_identifier(self):
+        self.put(A, "# Main\n## 模型拆分\n姿态输出张量 scale_factor one-to-many\n")
+        for term in ("姿", "姿态", "态输出", "姿态输出张量", "SCALE_FACTOR", "one-to-many"):
+            self.assertEqual(self.call("search", term)["results"][0]["line"], 2)
+        self.call("search", '" OR * "', "--top", "0", code=2)
 
-    def test_policy_does_not_expand_on_bad_metadata(self):
-        self.collection()
-        for data in (note(BASE.replace("private", "internal")), note(BASE.replace("private", "public")),
-                     note(BASE.replace("private", "restricted")), note(BASE.replace("private", "unknown")),
-                     note(BASE + "id: duplicate\n"), note(BASE + "category: project\n"),
-                     "# Legacy", note(body="# Secure\npassword=synthetic_fixture_123\n")):
-            self.write(A, data)
-            for cmd in (["check"], ["search", "Test"], ["audit"], ["stats"]):
-                self.call(*cmd, code=3)
+    def test_code_fences_and_section_lines(self):
+        self.put(A, note(body="# Main\n## Output\n" + chr(96)*3 + "\n## Not a heading\n" +
+                         chr(96)*3 + "\nTail\n"))
+        items = self.call("show", A)["sections"]
+        self.assertEqual([r["line"] for r in items], [7, 8])
+        self.assertIn("Not a heading", self.call("show", A, "--section", "8")["sections"][0]["text"])
+        self.call("show", A, "--section", "missing", code=3)
 
-    def test_no_directory_or_glob_grant(self):
-        for name in ("02-Tech-Stack/*", "01-Projects/", "00-Personal-CV/c.md", "99-raw/x.md",
-                     "02-Tech-Stack/Ultralytics/x.md", "02-Tech-Stack/../a.md"):
-            self.collection()
-            members = self.values["collections"]["learning"]["members"]
-            members[name] = members.pop(A)
-            self.call("stats", code=2)
-        self.collection("yes")
-        self.call("doctor", code=2)
+    def test_version_and_claims_are_scoped(self):
+        versions = ('scope:\n  versions: [{component: Runtime, version: "1.2"}]\n'
+                    'review: {policy: version_change, reviewed_on: null}\n')
+        self.put(A, note(BASE + versions + CLAIM, "# Main\nFirst\n## Output\nSecond\n"))
+        self.call("search", "First", "--evidence", "reported", code=3)
+        self.call("search", "Second", "--evidence", "verified", code=3)
+        self.call("context", "Second", "--version", "1.3", code=3)
+        self.call("search", "Second", "--level", "E3", code=3)
+        row = self.call("context", "Second", "--version", "Runtime@1.2",
+                        "--evidence", "reported")["results"][0]
+        self.assertEqual(row["claims"][0]["state"], "reported")
+        self.assertNotIn("level", row["claims"][0])
+        self.assertEqual(len(self.call("show", A, "--evidence", "reported")["sections"]), 1)
+        self.assertIn("version_changed", self.call("stale", "--against", "Runtime@1.4")["results"][0]["reasons"])
 
-    def test_discovery_from_foreign_cwd(self):
-        self.collection()
-        self.values["repositories"] = {"toolkit": str(TOOL.parent)}
-        self.cfg.write_text(json.dumps(self.values), encoding="utf-8")
-        other = self.home / "foreign"
-        other.mkdir()
-        (other / "INDEX.md").write_text(SENTINEL)
-        (other / "config.json").write_text(SENTINEL)
-        env = dict(os.environ, KB_CONFIG=str(self.cfg), PYTHONDONTWRITEBYTECODE="1")
-        env["PATH"] = str(TOOL) + os.pathsep + env["PATH"]
-        command = ["kb"] if os.name == "posix" else [sys.executable, str(TOOL / "kb")]
-        result = subprocess.run([*command, "stats", "--json"], cwd=other, env=env,
-                                check=True, capture_output=True)
-        self.assertEqual(json.loads(result.stdout)["documents"], 1)
-        self.assertNotIn(SENTINEL.encode(), result.stdout + result.stderr)
-        self.assertTrue(self.call("doctor")["toolkit_available"])
+    def test_verified_level_and_future_date(self):
+        c = CLAIM.replace("reported", "verified") + """    level: E3
+    verified_on: "2024-05-10"
+    method: fixture
+    applies_to: synthetic
+    source: {kind: test, locator: fixture}
+"""
+        self.put(A, note(BASE + c))
+        self.assertEqual(self.call("search", "量化", "--level", "E3")["results"][0]["claims"][0]["level"], "E3")
+        self.put(A, note(BASE + c.replace("2024", "2999")))
+        self.assertIn("future_verification", self.codes("check"))
+        self.call("search", "量化", "--level", "E3", code=3)
 
-    def test_no_implicit_grants_from_repository_config(self):
-        self.collection()
-        self.cfg = self.root / "config.json"
-        self.call("stats", code=2)
-        self.cfg = self.home / "grants.json"
-        self.values["version"] = 1
-        self.call("stats", code=2)
+    def test_stale_no_guessed_dates(self):
+        self.put(A, note(BASE + 'review: {policy: periodic, review_after: "2026-01-01", reviewed_on: "2025-10-01"}\n'))
+        self.put(B, "# Old\n")
+        self.assertEqual(self.call("stale", "--as-of", "2025-12-31")["results"], [])
+        self.assertEqual(self.call("stale", "--as-of", "2026-01-01")["results"][0]["reasons"], ["review_due"])
 
-    def test_web_url_is_not_a_drive_path(self):
-        self.put(A, note(body="# References\n[site](https://example.invalid/data/index)\n"))
-        self.assertNotIn("machine_path", self.codes("audit", code=0))
-        self.put(A, note(body="# Example\nC:\\Users\\example\\note.md\n"))
-        self.assertIn("machine_path", self.codes("audit", code=0))
+    def test_only_real_relations_and_context_budget(self):
+        self.put(A, "# One\n[Other](../01-Projects/b.md)\nshared\n")
+        self.put(B, "# Two\nshared\n")
+        self.assertEqual(self.call("related", A)["results"][0]["reasons"], ["outgoing"])
+        self.assertEqual(self.call("related", B)["results"][0]["reasons"], ["incoming"])
+        rows = self.call("context", "shared", "--chars", "9")["results"]
+        self.assertEqual(len(rows), 2)
+        self.assertLessEqual(sum(len(r["text"]) for r in rows), 9)
+        self.put(A, "# One\nshared\n")
+        self.assertEqual(self.call("related", A)["results"], [])
+
+    def test_official_is_independent(self):
+        from kbcli.index import cache_path
+        prefix = core.OFFICIAL
+        self.write(prefix + "manifest.json", '{"commit":"mock123"}')
+        p = prefix + "upstream/docs/en/tasks/pose.md"
+        self.write(p, "---\ntitle: test\n---\n# Upstream\n## Test\nexporter\n")
+        self.call("search", "exporter", code=3)
+        self.assertEqual(self.call("search", "exporter", "--version", "mock123",
+                                   "--corpus", "official")["results"][0]["line"], 5)
+        self.assertNotEqual(cache_path(self.root, "core"), cache_path(self.root, "official"))
+        self.call("show", p, code=3)
+        self.assertEqual(self.call("stats", "--corpus", "official")["documents"], 1)
+
+    def test_credentials_absent_from_cache_and_context(self):
+        self.put(A, "# Main\nsafe\napi_key=" + SENTINEL + "\n-----BEGIN PRIVATE KEY-----\n" +
+                 SENTINEL + "\n-----END PRIVATE KEY-----\n")
+        self.call("show", A)
+        self.call("context", "safe")
+        self.call("search", SENTINEL, "--mode", "B2", code=3)
+        for f in (self.home / "cache").rglob("*.sqlite3"):
+            self.assertNotIn(SENTINEL.encode(), f.read_bytes())
+
+    def test_text_fallback_and_section_mode(self):
+        self.put(A, "# Word\n## Next\nWord\n")
+        self.assertEqual(len(self.call("search", "Word", "--sections")["results"]), 2)
+        with patch("kbcli.__main__.has_fts", return_value=False):
+            self.assertEqual(self.call("search", "Word")["mode"], "B2")
+            self.call("search", "Word", "--evidence", "verified", code=2)
+
+    def test_read_only_cache_refreshes_in_memory(self):
+        self.assertEqual(self.call("index")["storage"], "disk")
+        self.put(A, "# Updated\nEphemeralTerm\n")
+        with patch("kbcli.index.os.access", side_effect=lambda p, mode: mode == os.R_OK):
+            info = self.call("index")
+            self.assertEqual((info["storage"], info["updated"]), ("memory", 1))
+            self.call("search", "EphemeralTerm")
+            self.call("search", "Output", code=3)
+        self.assertEqual(self.call("index")["updated"], 1)
+
+    def test_no_cache_directory_in_read_only_environment(self):
+        import errno
+        with patch("pathlib.Path.mkdir", side_effect=OSError(errno.EROFS, "fixture")):
+            self.assertEqual(self.call("index")["storage"], "memory")
+            self.call("search", "量化")

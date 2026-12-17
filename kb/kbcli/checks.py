@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import date
 from urllib.parse import unquote, urlsplit
 
-from .core import MD, SECRET, mapped, relative
+from .core import MD, SECRET, bounded, core_path, local_file, mapped, relative
 
 HOME = re.compile(r"(?<![\w/])(?:/(?:home|Users)/[^/\s]+|[a-zA-Z]:[\\/]|/(?:mnt|media|workspace|data)/)")
 
@@ -80,8 +80,7 @@ def link_status(path, href, structures):
     if target.startswith("../") or target == "..":
         return "external_unavailable"
     if target not in structures:
-        # Do not stat ungranted targets, even to distinguish missing from denied.
-        return "link_unchecked"
+        return "missing_link" if core_path(target) or target in {"INDEX.md", "TASK_INDEX.md"} else "link_unchecked"
     anchor = unquote(parsed.fragment)
     if anchor and not any(anchor in (h, slug(h)) for _, h in structures[target][0]):
         return "missing_anchor"
@@ -92,6 +91,20 @@ def inspect(root, docs, lines, repos, audit=False):
     issues = []
     ids, claims, names = set(), set(), set()
     structures = {p: structure(d.body) for p, d in docs.items() if not d.errors}
+    for name in ("INDEX.md", "TASK_INDEX.md", "AGENTS.md", ".kb/README.md", "02-Tech-Stack/Ultralytics/INDEX.md"):
+        nav = local_file(root, name)
+        if nav:
+            structures[name] = structure(bounded(nav).decode("utf-8-sig"))
+    for name in ("INDEX.md", "TASK_INDEX.md"):
+        for href in structures.get(name, ([], []))[1]:
+            code = link_status(name, href, structures)
+            if code == "link_unchecked":
+                dest = unquote(urlsplit(href).path)
+                if dest.startswith("02-Tech-Stack/Ultralytics/") and local_file(root, dest):
+                    continue
+                code = "missing_link"
+            if code:
+                issues.append(dict(path=name, code=code, count=1, severity="error"))
     states = git_states(root, docs) if audit else {}
     for path, doc in docs.items():
         def add(code, severity="error", count=1):

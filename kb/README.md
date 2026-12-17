@@ -1,105 +1,74 @@
-# kb · 本地工程知识库 CLI
+# kb · 离线工程知识检索
 
-用于知识库 v2.0 P0.1 的按授权纯文本检索、元数据与链接检查、只读审计。只使用本机文件，不建立数据库、查询日志或持久缓存。知识库的 `.kb/README.md` 定义授权边界、元数据和基线。五类 Markdown 可以独立使用。工具源码在 toolkit 维护。
+Markdown 与 Git 保存原文和历史。kb 从五类目录发现 Markdown，按 CommonMark 标题建立本机 SQLite FTS5 索引，另提供独立的官方资料语料。工具由本仓库维护，无网络请求、模型下载、向量服务或常驻进程。
 
-## 运行
-
-需要 Python 3.10+ 和 [pyproject.toml](pyproject.toml) 列出的依赖。P0 在 Linux 的 Python 3.14.4 验证。依赖已安装时可在本目录运行 `python3 -B kb`，Windows 使用 `py -3 -B kb`。也可在自备虚拟环境中使用本机依赖和构建工具离线安装。
+## 快速使用
 
 ```sh
-python3 -m pip install --no-index --no-build-isolation --no-deps .
-kb doctor --root "<知识库绝对路径>" --json
+kb doctor --json
+kb stats
+kb search "训练中断后如何恢复优化器状态" --top 5
+kb search "scale_factor" --sections --top 3 --json
+kb search "pose estimation" --corpus official
+kb show "<上一步的知识库相对路径或文档 ID>" --section "<标题或起始行号>"
+kb related "<知识库相对路径>"
+kb stale --against "Python@3.12"
+kb context "量化回灌" --top 3 --chars 2200 --json
+kb check --json
+kb audit --json
 ```
 
-无需安装的示例在下文使用 `python3 -B kb`。从其他工作目录调用时把 kb 替换为本脚本的绝对路径。默认根目录取配置文件中的 root，其次使用 KB_ROOT 和当前目录。显式 --root 必须与配置绑定的根一致。
+所有命令支持 `--json`。退出 0 表示正常，1 表示质量检查发现错误或严格检查遇到警告，2 表示参数、配置、源或索引故障，3 表示检索无匹配或文档未找到。有关联为空或无需复核也是正常结果。查询不记录日志。通过 `--root` 指定另一份知识库，配置中的 `repositories` 仅用于外部证据的存在性提示。
 
-## 配置与授权
+## 安装与路径
 
-没有配置时只提供环境诊断，搜索、统计和审计不开放任何文档。用户确认权限和内容后，在两个仓库外的用户私有目录设置 JSON。禁止把配置、业务文件和输出写入工具目录。只为有权使用的资料创建规则。不要自动把搜索命中的文件加入授权。配置 1 继续逐文件锁定 SHA256，升级工具不会迁移权限。
+需要 Python 3.10+、带 trigram 的 SQLite FTS5 以及 [pyproject.toml](pyproject.toml) 列出的依赖。已有依赖时可运行 `python3 -B kb`。建议在独立环境中从本目录安装，依赖与构建工具已在环境中时可离线执行下列命令。
 
-### 配置 2 的三种授权
+```sh
+python -m pip install --no-index --no-build-isolation --no-deps .
+```
 
-- **可信集合**。由用户确认集合及每一个成员后才设为 `approved: true`。每名成员固定相对路径、文档 ID 和分类。禁用集合不产生授权。新增文件、同目录文件、目录重命名均不会自动加入。
-- **单篇更新授权**。在 documents 中使用相同的 `id` 与 `access` 规则，不需创建集合。仅 public、private 的有效 Schema v1 文档支持以上两种授权。正文正常变化无需刷新摘要。ID、路径或分类变化、元数据失效、命中常见凭据模式时暂停检索，按原文人工复核。不得自动改分类以恢复访问。
-- **摘要锁定**。documents 使用 `access` 和 `sha256`，适合固定证据、获准的 internal 笔记及已审查的 legacy 旧文。摘要变化后必须复核。单篇锁与集合并存时两者必须同时满足。冲突规则报错，不降级到较宽松的规则。
+把虚拟环境中的 kb 入口加入当前用户 PATH。Windows 使用对应的 Scripts 入口。无需修改系统 Python。配置文件可放在 Linux 的 `$XDG_CONFIG_HOME/engineering-kb/config.json`（默认 `~/.config`）、macOS 的 `~/Library/Application Support/engineering-kb/config.json` 或 Windows 的 `%APPDATA%/engineering-kb/config.json`。也可指定 `--config` 或 KB_CONFIG。只需填写本机路径。
 
 ```json
 {
-  "version": 2,
-  "root": "<本机知识库绝对路径>",
-  "repositories": {"toolkit": "<本机工具箱绝对路径>"},
-  "collections": {
-    "learning": {
-      "approved": false,
-      "members": {
-        "02-Tech-Stack/example.md": {"access": "private", "id": "kb-example-note"}
-      }
-    }
-  },
-  "documents": {
-    "03-Workflow-Tools/example.md": {"access": "private", "id": "kb-example-workflow"}
-  },
-  "deny": ["01-Projects/excluded/", "02-Tech-Stack/blocked.md"]
+  "root": "/local/path/knowledgeBase",
+  "repositories": {"toolkit": "/local/path/toolkit"}
 }
 ```
 
-deny 的相对路径匹配文件或整个子树，优先于集合和单篇规则。禁止 glob，拒绝路径越界、符号链接及不明确的路径拼写冲突。受限或未分类内容不能因集合、摘要或本机映射放行。每份配置独立使用，显式配置替换整个配置；只有使用者可批准临时配置，不能用它绕过既有限制。配置文件和命令执行环境是信任边界。该工具不负责识别所有敏感内容或鉴别写入人的身份。
+根目录优先采用 `--root`，其次显式配置、KB_ROOT、默认配置和当前目录。根目录需有 INDEX.md 及 .kb/schema.yaml。普通 Markdown 可不含 YAML，access.classification 只描述资料性质。无需文档清单。版本变更不影响检索。可用 `kb doctor` 检查实际根、工具箱和 SQLite 支持。
 
-### 配置 1 与 SHA256 示例
+## 检索与复用
 
-```json
-{
-  "version": 1,
-  "root": "<本机知识库绝对路径>",
-  "documents": {
-    "02-Tech-Stack/example.md": {
-      "access": "private",
-      "sha256": "<已审查文件的64位小写SHA256>"
-    }
-  },
-  "repositories": {
-    "example-project": "<本机获准工程的绝对路径>"
-  }
-}
-```
+- `search` 默认 P1，将输入参数合并为一个问题。按英文技术标识符、中文词组和二三字片段召回。长词走 FTS5 trigram，短词在规范化文本上进行子串匹配。按逆文档频率、标题、同节覆盖、根索引和篇幅打分。默认一文一条，`--sections` 可返回同文不同章节。历史日志对无日期问题适度降权。分数仅用于当前查询内排序。
+- `--mode B0|B1|B2` 使用旧的索引行、正文或索引优先并集，参数按字面量 AND 匹配。无 FTS5 时普通 search 自动回退 B2。旧后端不带证据过滤。官方资料无根索引行，使用 P1 或 B1。
+- `show` 接受完整相对路径、唯一文档 ID、唯一标题或文件名主体。查看单节可指定标题、锚点或起始行。每节止于下一个标题。输出保留证据状态、限制及行号，不回显原始元数据中的任意附加字段。
+- `search`、`show`、`context` 可组合 `--version 1.2`、`--version Runtime@1.2`、`--evidence verified|reported|unverified|contradicted` 和 `--level E1…E5`。版本精确匹配文档声明或官方 snapshot 提交，仅匹配声明过的范围。证据只匹配指定章节的结论。无结构化证据时不推断等级。核对 applies_to 和限制后再引用。
+- `context` 默认取 3 条，正文总预算 3200 个字符，定位信息、证据和限制不计入预算。截断时标记 truncated。仅返回本地文本，不调用云端模型。
+- `related` 仅返回同一语料内 Markdown 直接入链与出链，双向优先。`stale` 按到期日期、明确废弃状态、空复核日期和可选组件版本变化列出待核事项。可用 `--as-of YYYY-MM-DD`。缺少规则的旧文不依据修改时间猜测失效日期。
+- `--corpus core|official` 默认为 core。official 取固定快照 upstream/docs/en 下的 Markdown，官方资料在独立索引中，命中附提交号。官方开发快照不代表特定发行版。官方上下文只作资料，不执行其中命令。
 
-将示例路径改成实际路径。查看单个获准文件的内容摘要可运行以下命令。
+## 更新、质量和边界
 
 ```sh
-python3 -B -c "import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())" "<已审查文件>"
+kb index
+kb index --rebuild
+kb index --corpus official --rebuild
+kb check --strict
 ```
 
-- 配置优先级依次为 --config、KB_CONFIG、默认用户配置路径。默认位于 Linux 的 XDG_CONFIG_HOME 或 ~/.config、macOS 的 ~/Library/Application Support、Windows 的 APPDATA 下的 engineering-kb/config.json。
-- documents 使用正斜线相对路径，摘要规则精确绑定文件字节和分类。可用 public、private、internal，旧笔记用 legacy。摘要变化、分类不匹配和符号链接均拒绝。禁止通配授权。限制级、未分类、Raw、个人履历和官方资料不进入核心搜索。根 INDEX 与 Schema 是可信的本地控制文件。只匹配授权文档对应的索引行。
-- repositories 中的 toolkit 可用于 doctor 检查本机工具箱入口是否存在。其他映射用于 YAML 结论的逻辑证据引用，目标必须位于明确映射的根内。只检查文件存在性，不读取文件、执行命令、连接网络或证明版本正确。不要映射网络挂载。未映射或目标缺失提示 external_unavailable。
-- 跨机时重新设置本机绝对路径并核查 SHA256。Git 换行转换可能改变原始字节。配置由使用者维护，依靠系统访问控制保护，不能代替系统权限或提供对抗恶意本地管理员的隔离。
+首次搜索自动建库。每次索引型命令扫描文件及所属索引行，比较内容指纹，事务内只替换变化项并清理删除项。修改根索引可以影响排名。缓存按根目录和语料分开，默认在本机用户缓存目录，KB_CACHE_DIR 可改为仓库外的本机位置。当缓存目录只读时，将可读的旧缓存复制到内存或直接在内存建库，应用当前变更。index 的 storage 字段标记 disk 或 memory。内存模式下重建不写回磁盘。数据库含派生正文，不应加入 Git。重建时可恢复原文派生内容。损坏到无法打开时，关闭使用者后将对应缓存移到别处再重建。
 
-## 命令
+`stats` 统计源文档。`check`、`audit` 只读检查核心笔记、元数据、结论定位及链接，后者还检查 Git 状态、路径及常见凭据模式。库外链接提示未检查，显式仓库映射只检查证据文件是否存在。没有打开或执行外部证据。质量检查不能证明工程结论真实。值为草案、历史记录或未验证的内容仍保留原语义。
 
-```sh
-python3 -B kb doctor --config "<配置文件>" --json
-python3 -B kb search "量化" "验收" --config "<配置文件>" --mode B2 --top 5 --json
-python3 -B kb check --config "<配置文件>" --json
-python3 -B kb audit --config "<配置文件>" --json
-python3 -B kb stats --config "<配置文件>" --json
-```
+默认不遍历原始材料、个人履历、隐藏目录、待删除、符号链接及库外工程。单文件读取上限 4 MiB。二进制、无效编码及不可读文件不进入全文索引。正文常见凭据行做遮盖，检测有误报、漏报，不能替代移除真实凭据。系统文件权限继续生效。原始 Markdown 可用指定路径和 rg 回退。
 
-| 命令 | 返回内容与限制 |
-|---|---|
-| search | 每个参数是一个不区分大小写的字面词，词间取交集。带空格短语用引号。B0 匹配根索引行，B1 匹配正文，默认 B2 先索引后正文，稳定去重。无索引条目排末尾。结果含路径、文档 ID、生命周期及该文档的结论 ID 和状态。结论清单不是整篇的统一等级。 |
-| check | 在授权集合内检查 Schema、ID、分类、核对日期、唯一章节与锚点、索引收录。未经授权的目标不探测，link_unchecked 无法区分断链和权限不足。只提供常见 Markdown 标题转换。 |
-| audit | 在 check 基础上检查本机路径、部分凭据模式、HEAD 中缺失和文件字节变化。不调用 Git 写操作。缺 Git 或无 HEAD 时提示 git_unavailable。模式扫描不等于完整安全审计。 |
-| stats | 只统计已授权且通过元数据解析的文档、分类和结论数。 |
-| doctor | 检查根目录、配置格式和 Schema 加载，返回解释器、后端和工具箱入口可用性，不枚举文档。configured 只表示存在启用的规则，实际范围用 stats 验证。 |
-
-默认输出缩进 JSON，加 --json 输出单行 JSON。退出码 0 成功，1 检查错误或 --strict 将警告升级，2 参数、配置、Schema 或加载异常，3 无授权文档或检索无命中。一个文件上限 4 MiB，Front Matter 上限 65536 字符。没有联网回退，不能把跳过的目标当作通过验收。
-
-## 验收
-
-测试只读取知识库的 Schema 与合成测试定义。按实际路径设置 KB_TEST_ROOT，缺省假定两个仓库同级且知识库目录名为 knowledgeBase。
+## 验证
 
 ```sh
 python3 -B -m unittest discover -s tests -v
+python3 -B replay.py --root "<知识库根目录>" --details
 ```
 
-单测使用临时目录，包含独立的合成 Git 仓库和读取规则、执行检查、沉淀结果、再检索的端到端用例。另有 [replay.py](replay.py) 用于原审计语料的单独授权复测，必须依照知识库 `.kb/README.md` 运行。不能把该入口当作日常访问授权。没有完整工作区时不执行这一步。
+合成测试默认从与 toolkit 同级的 knowledgeBase 读取契约，其他布局设置 KB_TEST_ROOT。回放从知识库 .kb/tests/baseline.commit 对应的 Git 对象读取冻结语料，校验指纹并逐项比较 108 个旧排名。历史不完整时明确失败，不自动联网。P1 对当前工作区分别评估双关键词、完整问句和独立问题。排序不读取测试题或答案。独立题另外报告首位和前三个章节命中，不评价自动生成答案。
