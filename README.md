@@ -11,11 +11,15 @@
 
 从其他项目归档的工具，其原始文件仍留在各自的项目里；改 bug 请改源仓库再同步过来。直接在本目录创建的工具以本目录为维护位置。
 
+## 接入知识库
+
+让本仓库与 knowledgeBase 同级，在本仓库根目录执行 `python3 kb/kb bootstrap`。Windows PowerShell 用 `py -3 .\kb\kb bootstrap`。使用 Python 3.10+，先预览可加 `--dry-run`。检查输出的 root、path_hint 和各 Agent 入口，重开会话后在工程目录用 `kb doctor --json` 核对。安装、冲突处理和验证见 [kb 使用说明](kb/README.md#安装与路径)。
+
 ## 常用工具
 
 | 工具 | 用途 | 来源 |
 | --- | --- | --- |
-| [kb](kb/) | 五类笔记与官方资料的离线章节检索、上下文、关联、复核与质量检查 | 本目录维护，配套知识库 .kb/README.md |
+| [kb](kb/) | 用户级初始化、Agent 入口诊断、五类笔记与官方资料的离线检索、复核与质量检查 | 本目录维护，配套知识库 .kb/README.md |
 | [onnxops](onnxops/) | 静态统计 ONNX 节点，附 Ubuntu 安装教程及独立验收脚本 | 本机 onnxops 移植，本目录维护 |
 | [camera_capture](camera_capture/) | 用 OpenCV 从摄像头拍一张照片，或按指定帧率拍摄指定张数 | 本目录新建 |
 | [git_repos](git_repos/) | 跨平台扫描目录中的 Git 仓库并汇总未提交与未跟踪内容 | 本目录新建 |

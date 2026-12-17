@@ -1,1 +1,3 @@
-"""Local, read-only knowledge base tools."""
+"""Local engineering knowledge tools."""
+
+__version__ = "0.2.1"

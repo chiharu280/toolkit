@@ -45,7 +45,9 @@ def replay(root):
                                         commit + ":" + path], stderr=subprocess.DEVNULL)
 
     frozen = json.loads(get(".kb/baseline.json"))
-    raw_cases = (folder / "retrieval.jsonl").read_bytes()
+    # Only the checked-out JSONL accepts Windows text transport. Frozen Git
+    # objects, original evidence and the official manifest stay byte-exact.
+    raw_cases = (folder / "retrieval.jsonl").read_bytes().replace(b"\r\n", b"\n")
     cases = [json.loads(row) for row in raw_cases.splitlines()]
     if digest(raw_cases) != frozen["cases_sha256"] or len(cases) != 36:
         raise ValueError("changed questions")

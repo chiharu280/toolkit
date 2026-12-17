@@ -10,7 +10,8 @@ from collections import Counter
 from datetime import date
 from urllib.parse import unquote, urlsplit
 
-from .core import MD, SECRET, bounded, core_path, local_file, mapped, relative
+from .core import MD, SECRET, bounded, core_path, local_file, mapped, relative, split_header
+from .paths import key
 
 HOME = re.compile(r"(?<![\w/])(?:/(?:home|Users)/[^/\s]+|[a-zA-Z]:[\\/]|/(?:mnt|media|workspace|data)/)")
 
@@ -60,7 +61,10 @@ def git_states(root, docs):
             header = f"blob {len(doc.raw)}\0".encode()
             actual = hashlib.new("sha1" if len(oid) == 40 else "sha256", header + doc.raw)
             if actual.hexdigest() != oid:
-                states[name] = "bytes_differ_from_head"
+                # Only the working-tree state of core Markdown is text-based.
+                # Do not change document.raw, source hashes or external evidence.
+                if doc.raw.replace(b"\r\n", b"\n") != git("cat-file", "blob", oid).replace(b"\r\n", b"\n"):
+                    states[name] = "bytes_differ_from_head"
         return states
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         return None
@@ -90,8 +94,9 @@ def link_status(path, href, structures):
 def inspect(root, docs, lines, repos, audit=False):
     issues = []
     ids, claims, names = set(), set(), set()
+    by_body, by_title = {}, {}
     structures = {p: structure(d.body) for p, d in docs.items() if not d.errors}
-    for name in ("INDEX.md", "TASK_INDEX.md", "AGENTS.md", ".kb/README.md", "02-Tech-Stack/Ultralytics/INDEX.md"):
+    for name in ("INDEX.md", "TASK_INDEX.md", "AGENTS.md", ".kb/README.md", ".kb/PROTOCOL.md", "README.md", "02-Tech-Stack/Ultralytics/INDEX.md"):
         nav = local_file(root, name)
         if nav:
             structures[name] = structure(bounded(nav).decode("utf-8-sig"))
@@ -115,7 +120,7 @@ def inspect(root, docs, lines, repos, audit=False):
                 add(error)
             continue
         headings, links = structures[path]
-        normalized = unicodedata.normalize("NFC", path).casefold()
+        normalized = key(path)
         if normalized in names:
             add("path_collision")
         names.add(normalized)
@@ -123,6 +128,19 @@ def inspect(root, docs, lines, repos, audit=False):
             add("not_in_index")
         if sum(tag == "h1" for tag, _ in headings) != 1:
             add("h1_count")
+        # Match the original text, not the redacted display body. Keep whitespace
+        # inside the document (code blocks, Markdown hard breaks) significant.
+        _, body = split_header(doc.raw.decode("utf-8-sig"))
+        fingerprint = hashlib.sha256(body.replace("\r\n", "\n").encode()).digest()
+        primary = by_body.setdefault(fingerprint, path)
+        title = next((key(t.strip()) for tag, t in headings if tag == "h1"), "")
+        same_title = by_title.setdefault(title, path)
+        if primary != path and (not doc.kb_id or not docs[primary].kb_id):
+            issues.append(dict(code="duplicate_legacy_body", path=path, other=primary,
+                               severity="error", count=1))
+        elif title and same_title != path and (not doc.kb_id or not docs[same_title].kb_id):
+            issues.append(dict(code="duplicate_legacy_title", path=path, other=same_title,
+                               severity="warning", count=1))
         if doc.kb_id:
             if doc.kb_id in ids:
                 add("duplicate_id")

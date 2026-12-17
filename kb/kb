@@ -2,6 +2,6 @@
 import sys
 
 sys.dont_write_bytecode = True
-from kbcli.__main__ import main
+from kbcli.entry import main
 
 sys.exit(main())

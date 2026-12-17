@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit
 from .core import (MD, OFFICIAL, SECRET, Invalid, bounded, discover, document,
                    index_lines, local_file, redact, schema)
 
-FORMAT = 3
+FORMAT = 4
 
 
 def normalized(text):
@@ -32,7 +32,7 @@ def cache_path(root, corpus):
     else:
         home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     base = Path(os.environ.get("KB_CACHE_DIR", home / "engineering-kb")).expanduser()
-    key = hashlib.blake2b(os.fsencode(root), digest_size=12).hexdigest()
+    key = hashlib.blake2b(os.fsencode(os.path.normcase(root)), digest_size=12).hexdigest()
     folder = base / key
     if folder.resolve().is_relative_to(root) or folder.is_symlink():
         raise Invalid()

@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import stat
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -15,6 +13,8 @@ import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 from markdown_it import MarkdownIt
 from referencing import Registry
+
+from .paths import Invalid, default_config, pairs, read_settings, select_root
 
 CATEGORIES = dict(zip(
     ("01-Projects", "02-Tech-Stack", "03-Workflow-Tools", "04-Standard-Specs", "05-Daily-Log"),
@@ -33,21 +33,8 @@ INDEX_LINK = re.compile(r"\]\(([^)]+\.md)\)")
 MAX_BYTES = 4 * 1024 * 1024
 
 
-class Invalid(Exception):
-    """Never forward the underlying parser error or offending text."""
-
-
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def pairs(items):
-    result = {}
-    for key, value in items:
-        if not isinstance(key, str) or key in result:
-            raise Invalid()
-        result[key] = value
-    return result
 
 
 class Safe(yaml.SafeLoader):
@@ -127,28 +114,11 @@ def bounded(path):
     return data
 
 
-def default_config():
-    if os.environ.get("KB_CONFIG"):
-        return Path(os.environ["KB_CONFIG"])
-    if sys.platform == "win32":
-        home = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
-    elif sys.platform == "darwin":
-        home = Path.home() / "Library/Application Support"
-    else:
-        home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return home / "engineering-kb/config.json"
-
-
 def config(root_arg=None, config_arg=None):
     file = Path(config_arg).expanduser() if config_arg else default_config()
-    cfg = {}
-    if config_arg or os.environ.get("KB_CONFIG") or file.exists():
-        cfg = json.loads(bounded(file).decode("utf-8-sig"), object_pairs_hook=pairs)
-        if not isinstance(cfg, dict):
-            raise Invalid()
-    source = cfg.get("root") if config_arg else os.environ.get("KB_ROOT")
-    root = Path(root_arg or source or cfg.get("root") or ".").expanduser().resolve()
-    if not local_file(root, "INDEX.md"):
+    cfg = read_settings(file, bool(config_arg or os.environ.get("KB_CONFIG")))
+    root, _ = select_root(root_arg, config_arg, cfg)
+    if root is None or not local_file(root, "INDEX.md"):
         raise Invalid()
     repos = cfg.get("repositories", {})
     if not isinstance(repos, dict) or any(
@@ -251,7 +221,7 @@ def document(name, raw, validator, official=False):
         m = re.match(r"\A---\r?\n.*?\n---(?:\r?\n|$)", text, re.S)
         return Document(name, raw, redact(text[m.end():] if m else text), {})
     try:
-        meta, body = split_header(text)
+        meta, body = split_header(text.replace("\r\n", "\n"))
     except (Invalid, yaml.YAMLError, ValueError, RecursionError):
         return Document(name, raw, "", {}, ["front_matter"])
     if "kb_schema" in meta:

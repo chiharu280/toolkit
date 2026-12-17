@@ -12,6 +12,8 @@ from .checks import inspect, slug
 from .core import Invalid, config, index_lines, load_docs, local_file, ranks, schema
 from .index import connect, normalized, refresh
 from .search import details, eligible, rank
+from .paths import key
+from . import setup
 
 
 class Parser(argparse.ArgumentParser):
@@ -20,7 +22,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def parse(argv):
-    p = Parser(prog="kb", description="Offline Markdown search. Use index --rebuild to regenerate FTS.",
+    p = Parser(prog="kb", description="Offline Markdown search. Use kb bootstrap --help for installation and kb index --rebuild for FTS.",
                allow_abbrev=False)
     p.add_argument("command", choices=["search", "show", "context", "related", "stale",
                                       "index", "stats", "doctor", "check", "audit"])
@@ -40,6 +42,7 @@ def parse(argv):
     p.add_argument("--as-of", type=date.fromisoformat)
     p.add_argument("--against", help="flag changed component@version")
     p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--probe-codex", action="store_true", help="render local Codex prompt input without a model call")
     p.add_argument("--strict", action="store_true")
     a = p.parse_intermixed_args(argv)
     cmd = a.command
@@ -48,7 +51,7 @@ def parse(argv):
     if any(not s.strip() for s in a.terms) or (cmd in {"show", "related"} and len(a.terms) != 1):
         raise Invalid()
     for value, commands in [
-        (a.sections, ("search", "context")), (a.mode, ("search",)), (a.strict, ("check", "audit")), (a.section, ("show",)),
+        (a.probe_codex, ("doctor",)), (a.sections, ("search", "context")), (a.mode, ("search",)), (a.strict, ("check", "audit")), (a.section, ("show",)),
         (a.rebuild, ("index",)), (a.as_of or a.against, ("stale",)), (a.chars is not None, ("context",)),
         (a.top is not None, ("search", "context", "related")),
         (a.version or a.level or a.evidence, ("search", "context", "show")),
@@ -73,7 +76,7 @@ def resolve(db, value):
     options = []
     for path, info in db.execute("SELECT path,info FROM docs"):
         data = json.loads(info)
-        if value in (data["id"], data["title"], Path(path).stem):
+        if key(value) == key(path) or value in (data["id"], data["title"], Path(path).stem):
             options.append((path, data))
     if len(options) > 1:
         raise Invalid()
@@ -175,13 +178,7 @@ def run(a):
     root, repos = config(a.root, a.config)
     cmd = a.command
     if cmd == "doctor":
-        spec = schema(root)
-        toolkit = repos.get("toolkit")
-        available = bool(toolkit and local_file(Path(toolkit).resolve(), "kb/pyproject.toml"))
-        return 0, dict(schema=spec.schema["properties"]["kb_schema"]["const"],
-                       python=sys.version.split()[0], sqlite=sqlite3.sqlite_version,
-                       backend="fts5" if has_fts() else "text", root=str(root),
-                       toolkit_available=available)
+        return setup.doctor(a, root, repos)
     if cmd in {"check", "audit", "stats"}:
         docs = load_docs(root, schema(root), a.corpus)
         if cmd == "stats":
@@ -236,6 +233,8 @@ def render(out):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["bootstrap"]:
+        return setup.main(argv[1:])
     try:
         code, out = run(parse(argv))
     except sqlite3.Error:
@@ -243,6 +242,10 @@ def main(argv=None):
     except Exception:
         # Avoid copying source YAML, secrets or command arguments to diagnostics.
         code, out = 2, {"error": "invalid_arguments_config_or_source"}
+    if code == 2 and argv[:1] == ["doctor"]:
+        out["hint"] = "Check KB_CONFIG, KB_ROOT and --root, or run bootstrap --dry-run. Fallback: INDEX.md / TASK_INDEX.md."
+    if argv[:1] == ["search"] and "--json" in argv:
+        out["status"] = "已检索" if code in (0, 3) else "失败"
     print(json.dumps(out, ensure_ascii=False) if "--json" in argv else render(out))
     return code
 
